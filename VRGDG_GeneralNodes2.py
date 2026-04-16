@@ -918,6 +918,772 @@ class VRGDG_MuteUnmute4PromptCreatorWF_0(VRGDG_SetGroupStateMulti):
 _ensure_test_save_route_registered()
 
 
+class VRGDG_StoryGroupJsonFixer:
+    REQUIRED_GROUP_KEYS = ("index", "subject", "camera", "scene_and_lighting", "frame")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": ""}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "JSON", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("fixed_text", "json_output", "was_fixed", "notes")
+    FUNCTION = "fix_json"
+    CATEGORY = "VRGDG/General"
+
+    def _strip_markdown_json_fence(self, text):
+        value = str(text or "").strip()
+        if value.startswith("```"):
+            lines = value.splitlines()
+            if lines:
+                first = lines[0].strip().lower()
+                if first == "```" or first.startswith("```json"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                value = "\n".join(lines).strip()
+        return value
+
+    def _basic_cleanup(self, text):
+        cleaned = self._strip_markdown_json_fence(text)
+        cleaned = cleaned.replace("\ufeff", "").replace("\u200b", "")
+        cleaned = cleaned.replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
+        return cleaned.strip()
+
+    def _extract_json_slice(self, text):
+        start_candidates = [idx for idx in (text.find("{"), text.find("[")) if idx >= 0]
+        if not start_candidates:
+            return text
+        start = min(start_candidates)
+        end_obj = text.rfind("}")
+        end_arr = text.rfind("]")
+        end = max(end_obj, end_arr)
+        if end >= start:
+            return text[start : end + 1]
+        return text[start:]
+
+    def _remove_duplicate_open_braces(self, text):
+        chars = []
+        in_string = False
+        escaped = False
+        i = 0
+        changes = 0
+
+        while i < len(text):
+            ch = text[i]
+            if in_string:
+                chars.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+
+            if ch == '"':
+                in_string = True
+                chars.append(ch)
+                i += 1
+                continue
+
+            if ch == "{":
+                chars.append(ch)
+                j = i + 1
+                while j < len(text) and text[j].isspace():
+                    j += 1
+                if j < len(text) and text[j] == "{":
+                    changes += 1
+                    i = j
+                    continue
+                i += 1
+                continue
+
+            chars.append(ch)
+            i += 1
+
+        return "".join(chars), changes
+
+    def _remove_trailing_commas(self, text):
+        import re
+
+        updated = re.sub(r",(\s*[}\]])", r"\1", text)
+        return updated, int(updated != text)
+
+    def _insert_missing_object_commas(self, text):
+        chars = []
+        in_string = False
+        escaped = False
+        changes = 0
+        i = 0
+
+        while i < len(text):
+            ch = text[i]
+            chars.append(ch)
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+
+            if ch == '"':
+                in_string = True
+                i += 1
+                continue
+
+            if ch == "}":
+                j = i + 1
+                whitespace = []
+                while j < len(text) and text[j].isspace():
+                    whitespace.append(text[j])
+                    j += 1
+                if j < len(text) and text[j] == "{":
+                    chars.extend(whitespace)
+                    chars.append(",")
+                    changes += 1
+                    i = j
+                    continue
+            i += 1
+
+        return "".join(chars), changes
+
+    def _balance_outer_structure(self, text):
+        stripped = text.strip()
+        changes = 0
+        if stripped.startswith("{") and stripped.count("{") > stripped.count("}"):
+            text += "}" * (stripped.count("{") - stripped.count("}"))
+            changes += 1
+        if stripped.startswith("[") and stripped.count("[") > stripped.count("]"):
+            text += "]" * (stripped.count("[") - stripped.count("]"))
+            changes += 1
+        if '"groups"' in text:
+            prefix = text.split('"groups"', 1)[0]
+            if prefix.count("[") > prefix.count("]") + 1:
+                text += "]" * (prefix.count("[") - prefix.count("]") - 1)
+                changes += 1
+            if text.count("[") > text.count("]"):
+                text += "]" * (text.count("[") - text.count("]"))
+                changes += 1
+        return text, changes
+
+    def _format_json_error(self, exc, text, label):
+        if not isinstance(exc, json.JSONDecodeError):
+            return f"{label}: {exc}"
+
+        lines = str(text or "").splitlines()
+        context = ""
+        if 1 <= exc.lineno <= len(lines):
+            line = lines[exc.lineno - 1]
+            pointer = " " * max(0, exc.colno - 1) + "^"
+            context = f" Line {exc.lineno}, column {exc.colno}:\n{line}\n{pointer}"
+        return f"{label}: {exc.msg}.{context}"
+
+    def _validate_story_payload(self, data):
+        errors = []
+        if not isinstance(data, dict):
+            return ["Top-level JSON must be an object with 'story_summary' and 'groups'."]
+
+        if "story_summary" not in data:
+            errors.append("Missing top-level key 'story_summary'.")
+        elif not isinstance(data.get("story_summary"), str):
+            errors.append("'story_summary' must be a string.")
+
+        if "groups" not in data:
+            errors.append("Missing top-level key 'groups'.")
+            return errors
+
+        groups = data.get("groups")
+        if not isinstance(groups, list):
+            errors.append("'groups' must be a list.")
+            return errors
+
+        seen_indexes = set()
+        for pos, group in enumerate(groups, start=1):
+            if not isinstance(group, dict):
+                errors.append(f"groups[{pos}] must be an object.")
+                continue
+
+            missing = [key for key in self.REQUIRED_GROUP_KEYS if key not in group]
+            if missing:
+                errors.append(f"groups[{pos}] is missing keys: {', '.join(missing)}.")
+
+            if "index" in group:
+                try:
+                    index_value = int(group.get("index"))
+                    if index_value <= 0:
+                        errors.append(f"groups[{pos}].index must be greater than 0.")
+                    elif index_value in seen_indexes:
+                        errors.append(f"Duplicate group index {index_value}.")
+                    else:
+                        seen_indexes.add(index_value)
+                except Exception:
+                    errors.append(f"groups[{pos}].index must be an integer.")
+
+            for key in self.REQUIRED_GROUP_KEYS[1:]:
+                if key in group and not isinstance(group.get(key), str):
+                    errors.append(f"groups[{pos}].{key} must be a string.")
+
+        return errors
+
+    def _normalize_group(self, item, fallback_index):
+        if not isinstance(item, dict):
+            item = {}
+
+        normalized = {}
+        raw_index = item.get("index", fallback_index)
+        try:
+            normalized["index"] = int(raw_index)
+        except Exception:
+            normalized["index"] = fallback_index
+
+        for key in self.REQUIRED_GROUP_KEYS[1:]:
+            value = item.get(key, "")
+            if value is None:
+                value = ""
+            elif not isinstance(value, str):
+                value = str(value)
+            normalized[key] = value
+        return normalized
+
+    def _normalize_story_payload(self, data):
+        validation_errors = self._validate_story_payload(data)
+        if validation_errors:
+            raise ValueError(" ".join(validation_errors))
+
+        story_summary = data.get("story_summary", "")
+        groups = data.get("groups", [])
+
+        normalized_groups = []
+        for idx, group in enumerate(groups, start=1):
+            normalized_groups.append(self._normalize_group(group, idx))
+
+        normalized_groups.sort(key=lambda item: item.get("index", 0))
+        for idx, group in enumerate(normalized_groups, start=1):
+            if group.get("index") <= 0:
+                group["index"] = idx
+
+        return {
+            "story_summary": story_summary,
+            "groups": normalized_groups,
+        }
+
+    def _repair_schema_text(self, text):
+        notes = []
+        working = self._basic_cleanup(text)
+        sliced = self._extract_json_slice(working)
+        if sliced != working:
+            notes.append("trimmed extra text outside JSON")
+            working = sliced
+
+        working, duplicate_count = self._remove_duplicate_open_braces(working)
+        if duplicate_count:
+            notes.append(f"removed duplicate '{{' x{duplicate_count}")
+
+        working, comma_cleanup = self._remove_trailing_commas(working)
+        if comma_cleanup:
+            notes.append("removed trailing commas")
+
+        working, inserted_commas = self._insert_missing_object_commas(working)
+        if inserted_commas:
+            notes.append(f"inserted missing commas between objects x{inserted_commas}")
+
+        working, balance_changes = self._balance_outer_structure(working)
+        if balance_changes:
+            notes.append("balanced closing brackets/braces")
+
+        return working, notes
+
+    def fix_json(self, text):
+        original = self._basic_cleanup(text)
+        notes = []
+
+        try:
+            parsed = json.loads(original)
+        except json.JSONDecodeError as exc:
+            repaired_text, notes = self._repair_schema_text(text)
+            try:
+                parsed = json.loads(repaired_text)
+            except json.JSONDecodeError as repaired_exc:
+                original_error = self._format_json_error(exc, original, "Original JSON parse failed")
+                repaired_error = self._format_json_error(repaired_exc, repaired_text, "Repair attempt still invalid")
+                raise ValueError(f"VRGDG_StoryGroupJsonFixer: {original_error}\n{repaired_error}")
+        else:
+            repaired_text = original
+
+        try:
+            normalized = self._normalize_story_payload(parsed)
+        except ValueError as exc:
+            raise ValueError(f"VRGDG_StoryGroupJsonFixer schema error: {exc}")
+        fixed_text = json.dumps(normalized, indent=2, ensure_ascii=False)
+        was_fixed = bool(notes) or fixed_text.strip() != original.strip()
+        note_text = "; ".join(notes) if notes else ("normalized formatting" if was_fixed else "")
+        return (fixed_text, normalized, was_fixed, note_text)
+
+
+class VRGDG_LyricSegmentJsonFixer:
+    OUTPUT_KEY_PATTERN = "lyricSegment"
+    ACCEPTED_KEY_PREFIXES = ("lyricSegment", "segment")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": ""}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "JSON", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("fixed_text", "json_output", "was_fixed", "notes")
+    FUNCTION = "fix_json"
+    CATEGORY = "VRGDG/General"
+
+    def _strip_markdown_json_fence(self, text):
+        value = str(text or "").strip()
+        if value.startswith("```"):
+            lines = value.splitlines()
+            if lines:
+                first = lines[0].strip().lower()
+                if first == "```" or first.startswith("```json"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                value = "\n".join(lines).strip()
+        return value
+
+    def _basic_cleanup(self, text):
+        cleaned = self._strip_markdown_json_fence(text)
+        cleaned = cleaned.replace("\ufeff", "").replace("\u200b", "")
+        cleaned = cleaned.replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
+        return cleaned.strip()
+
+    def _escape_unescaped_inner_quotes(self, s):
+        chars = []
+        in_string = False
+        escaped = False
+        n = len(s)
+        i = 0
+
+        while i < n:
+            ch = s[i]
+
+            if not in_string:
+                chars.append(ch)
+                if ch == '"':
+                    in_string = True
+                    escaped = False
+                i += 1
+                continue
+
+            if escaped:
+                chars.append(ch)
+                escaped = False
+                i += 1
+                continue
+
+            if ch == "\\":
+                chars.append(ch)
+                escaped = True
+                i += 1
+                continue
+
+            if ch == '"':
+                j = i + 1
+                while j < n and s[j].isspace():
+                    j += 1
+                next_ch = s[j] if j < n else ""
+                if next_ch not in [",", "}", "]", ":", ""]:
+                    chars.append("\\")
+                    chars.append('"')
+                    i += 1
+                    continue
+
+                chars.append(ch)
+                in_string = False
+                i += 1
+                continue
+
+            chars.append(ch)
+            i += 1
+
+        return "".join(chars)
+
+    def _extract_json_slice(self, text):
+        start = text.find("{")
+        if start < 0:
+            return text
+        end = text.rfind("}")
+        if end >= start:
+            return text[start : end + 1]
+        return text[start:]
+
+    def _remove_duplicate_open_braces(self, text):
+        chars = []
+        in_string = False
+        escaped = False
+        i = 0
+        changes = 0
+
+        while i < len(text):
+            ch = text[i]
+            if in_string:
+                chars.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+
+            if ch == '"':
+                in_string = True
+                chars.append(ch)
+                i += 1
+                continue
+
+            if ch == "{":
+                chars.append(ch)
+                j = i + 1
+                while j < len(text) and text[j].isspace():
+                    j += 1
+                if j < len(text) and text[j] == "{":
+                    changes += 1
+                    i = j
+                    continue
+                i += 1
+                continue
+
+            chars.append(ch)
+            i += 1
+
+        return "".join(chars), changes
+
+    def _remove_trailing_commas(self, text):
+        import re
+
+        updated = re.sub(r",(\s*[}\]])", r"\1", text)
+        return updated, int(updated != text)
+
+    def _insert_missing_key_commas(self, text):
+        import re
+
+        updated = re.sub(
+            r'("(?:(?:lyricSegment)|(?:segment))\d+"\s*:\s*"((?:\\.|[^"\\])*)")(\s*)"(?=(?:(?:lyricSegment)|(?:segment))\d+"\s*:)',
+            r'\1,\3"',
+            text,
+            flags=re.DOTALL,
+        )
+        return updated, int(updated != text)
+
+    def _balance_outer_structure(self, text):
+        stripped = text.strip()
+        changes = 0
+        if stripped.startswith("{") and stripped.count("{") > stripped.count("}"):
+            text += "}" * (stripped.count("{") - stripped.count("}"))
+            changes += 1
+        return text, changes
+
+    def _format_json_error(self, exc, text, label):
+        if not isinstance(exc, json.JSONDecodeError):
+            return f"{label}: {exc}"
+
+        lines = str(text or "").splitlines()
+        context = ""
+        if 1 <= exc.lineno <= len(lines):
+            line = lines[exc.lineno - 1]
+            pointer = " " * max(0, exc.colno - 1) + "^"
+            context = f" Line {exc.lineno}, column {exc.colno}:\n{line}\n{pointer}"
+        return f"{label}: {exc.msg}.{context}"
+
+    def _split_key(self, key):
+        if not isinstance(key, str):
+            return None, None
+        for prefix in self.ACCEPTED_KEY_PREFIXES:
+            if key.startswith(prefix):
+                return prefix, key[len(prefix) :]
+        return None, None
+
+    def _validate_payload(self, data):
+        errors = []
+        if not isinstance(data, dict):
+            return ["Top-level JSON must be an object of lyricSegment/segment keys."]
+
+        keys = list(data.keys())
+        if not keys:
+            return ["At least one lyricSegment or segment key is required."]
+
+        segment_numbers = []
+        found_prefixes = set()
+        for key, value in data.items():
+            prefix, suffix = self._split_key(key)
+            if prefix is None:
+                errors.append(f"Invalid key '{key}'. Expected keys like lyricSegment1 or segment1.")
+                continue
+            found_prefixes.add(prefix)
+            try:
+                segment_number = int(suffix)
+            except Exception:
+                errors.append(f"Invalid key '{key}'. Expected numeric suffix, e.g. lyricSegment1 or segment1.")
+                continue
+            if segment_number <= 0:
+                errors.append(f"Invalid segment number in '{key}'. It must be greater than 0.")
+                continue
+            segment_numbers.append(segment_number)
+            if not isinstance(value, str):
+                errors.append(f"{key} must be a string.")
+
+        if len(found_prefixes) > 1:
+            errors.append("Do not mix 'segmentN' and 'lyricSegmentN' keys in the same object.")
+
+        if not segment_numbers:
+            errors.append("No valid lyricSegment/segment keys were found.")
+        else:
+            unique_numbers = sorted(set(segment_numbers))
+            expected = list(range(1, len(unique_numbers) + 1))
+            if unique_numbers != expected:
+                errors.append(
+                    "lyricSegment/segment keys must be sequential starting at 1. "
+                    f"Found: {', '.join(str(n) for n in unique_numbers)}."
+                )
+
+        return errors
+
+    def _normalize_payload(self, data):
+        validation_errors = self._validate_payload(data)
+        if validation_errors:
+            raise ValueError(" ".join(validation_errors))
+
+        ordered_items = []
+        for key, value in data.items():
+            _, suffix = self._split_key(key)
+            segment_number = int(str(suffix))
+            ordered_items.append((segment_number, "" if value is None else str(value)))
+
+        ordered_items.sort(key=lambda item: item[0])
+        normalized = {}
+        for idx, (_, value) in enumerate(ordered_items, start=1):
+            normalized[f"{self.OUTPUT_KEY_PATTERN}{idx}"] = value
+        return normalized
+
+    def _repair_schema_text(self, text):
+        notes = []
+        working = self._basic_cleanup(text)
+        sliced = self._extract_json_slice(working)
+        if sliced != working:
+            notes.append("trimmed extra text outside JSON")
+            working = sliced
+
+        working, duplicate_count = self._remove_duplicate_open_braces(working)
+        if duplicate_count:
+            notes.append(f"removed duplicate '{{' x{duplicate_count}")
+
+        escaped_quotes = self._escape_unescaped_inner_quotes(working)
+        if escaped_quotes != working:
+            working = escaped_quotes
+            notes.append("escaped inner quotes inside segment text")
+
+        working, comma_cleanup = self._remove_trailing_commas(working)
+        if comma_cleanup:
+            notes.append("removed trailing commas")
+
+        working, inserted_commas = self._insert_missing_key_commas(working)
+        if inserted_commas:
+            notes.append(f"inserted missing commas between lyric segments x{inserted_commas}")
+
+        working, balance_changes = self._balance_outer_structure(working)
+        if balance_changes:
+            notes.append("balanced closing braces")
+
+        return working, notes
+
+    def fix_json(self, text):
+        original = self._basic_cleanup(text)
+        notes = []
+
+        try:
+            parsed = json.loads(original)
+        except json.JSONDecodeError as exc:
+            repaired_text, notes = self._repair_schema_text(text)
+            try:
+                parsed = json.loads(repaired_text)
+            except json.JSONDecodeError as repaired_exc:
+                original_error = self._format_json_error(exc, original, "Original JSON parse failed")
+                repaired_error = self._format_json_error(repaired_exc, repaired_text, "Repair attempt still invalid")
+                raise ValueError(f"VRGDG_LyricSegmentJsonFixer: {original_error}\n{repaired_error}")
+        else:
+            repaired_text = original
+
+        try:
+            normalized = self._normalize_payload(parsed)
+        except ValueError as exc:
+            raise ValueError(f"VRGDG_LyricSegmentJsonFixer schema error: {exc}")
+
+        fixed_text = json.dumps(normalized, indent=2, ensure_ascii=False)
+        was_fixed = bool(notes) or fixed_text.strip() != original.strip()
+        note_text = "; ".join(notes) if notes else ("normalized formatting" if was_fixed else "")
+        return (fixed_text, normalized, was_fixed, note_text)
+
+
+class VRGDG_LyricSegmentDurationMerger:
+    ACCEPTED_KEY_PREFIXES = ("lyricSegment", "segment")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "srt_text": ("STRING", {"multiline": True, "default": ""}),
+                "segments_json": ("STRING", {"multiline": True, "default": "{}"}),
+                "strict_count_match": ("BOOLEAN", {"default": True}),
+                "decimal_places": ("INT", {"default": 3, "min": 0, "max": 6, "step": 1}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "JSON", "INT", "INT")
+    RETURN_NAMES = ("merged_text", "merged_json", "segment_count", "duration_count")
+    FUNCTION = "merge"
+    CATEGORY = "VRGDG/General"
+
+    def _strip_markdown_json_fence(self, text):
+        value = str(text or "").strip()
+        if value.startswith("```"):
+            lines = value.splitlines()
+            if lines:
+                first = lines[0].strip().lower()
+                if first == "```" or first.startswith("```json"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                value = "\n".join(lines).strip()
+        return value
+
+    def _split_key(self, key):
+        if not isinstance(key, str):
+            return None, None
+        for prefix in self.ACCEPTED_KEY_PREFIXES:
+            if key.startswith(prefix):
+                return prefix, key[len(prefix) :]
+        return None, None
+
+    def _parse_segments(self, segments_json):
+        cleaned = self._strip_markdown_json_fence(segments_json)
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"VRGDG_LyricSegmentDurationMerger: segment JSON is invalid at line {exc.lineno}, "
+                f"column {exc.colno}: {exc.msg}"
+            )
+
+        if not isinstance(data, dict):
+            raise ValueError("VRGDG_LyricSegmentDurationMerger: segment JSON must be an object.")
+
+        found_prefixes = set()
+        ordered_segments = []
+        for key, value in data.items():
+            prefix, suffix = self._split_key(key)
+            if prefix is None:
+                raise ValueError(
+                    f"VRGDG_LyricSegmentDurationMerger: invalid key '{key}'. "
+                    "Expected keys like lyricSegment1 or segment1."
+                )
+            found_prefixes.add(prefix)
+            try:
+                index = int(suffix)
+            except Exception:
+                raise ValueError(
+                    f"VRGDG_LyricSegmentDurationMerger: invalid key '{key}'. "
+                    "Numeric suffix is required."
+                )
+            if index <= 0:
+                raise ValueError(
+                    f"VRGDG_LyricSegmentDurationMerger: invalid key '{key}'. Index must be greater than 0."
+                )
+            if not isinstance(value, str):
+                raise ValueError(f"VRGDG_LyricSegmentDurationMerger: {key} must map to a string.")
+            ordered_segments.append((index, key, value))
+
+        if not ordered_segments:
+            raise ValueError("VRGDG_LyricSegmentDurationMerger: no segment keys were found.")
+
+        if len(found_prefixes) > 1:
+            raise ValueError(
+                "VRGDG_LyricSegmentDurationMerger: do not mix 'segmentN' and 'lyricSegmentN' keys."
+            )
+
+        ordered_segments.sort(key=lambda item: item[0])
+        expected = list(range(1, len(ordered_segments) + 1))
+        actual = [item[0] for item in ordered_segments]
+        if actual != expected:
+            raise ValueError(
+                "VRGDG_LyricSegmentDurationMerger: segment keys must be sequential starting at 1. "
+                f"Found: {', '.join(str(v) for v in actual)}."
+            )
+        return ordered_segments
+
+    def _to_seconds(self, timestamp):
+        hours, minutes, seconds_ms = timestamp.split(":")
+        seconds, milliseconds = seconds_ms.split(",")
+        return (
+            int(hours) * 3600
+            + int(minutes) * 60
+            + int(seconds)
+            + int(milliseconds) / 1000.0
+        )
+
+    def _parse_durations(self, srt_text):
+        import re
+
+        matches = re.findall(
+            r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})",
+            str(srt_text or ""),
+        )
+        if not matches:
+            raise ValueError("VRGDG_LyricSegmentDurationMerger: no SRT timestamps were found.")
+
+        durations = []
+        for start, end in matches:
+            duration = self._to_seconds(end) - self._to_seconds(start)
+            if duration < 0:
+                raise ValueError(
+                    "VRGDG_LyricSegmentDurationMerger: found a subtitle end time earlier than its start time."
+                )
+            durations.append(duration)
+        return durations
+
+    def _format_duration(self, value, decimal_places):
+        rounded = round(float(value), int(decimal_places))
+        text = f"{rounded:.{int(decimal_places)}f}" if int(decimal_places) > 0 else str(int(round(rounded)))
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text or "0"
+
+    def merge(self, srt_text, segments_json, strict_count_match=True, decimal_places=3):
+        ordered_segments = self._parse_segments(segments_json)
+        durations = self._parse_durations(srt_text)
+
+        if strict_count_match and len(ordered_segments) != len(durations):
+            raise ValueError(
+                "VRGDG_LyricSegmentDurationMerger: segment count does not match SRT duration count. "
+                f"Segments: {len(ordered_segments)}, durations: {len(durations)}."
+            )
+
+        merged = {}
+        for idx, (_, original_key, value) in enumerate(ordered_segments):
+            duration_value = durations[idx] if idx < len(durations) else 0.0
+            duration_text = self._format_duration(duration_value, decimal_places)
+            merged[f"{original_key}_duration_{duration_text}"] = value
+
+        merged_text = json.dumps(merged, indent=2, ensure_ascii=False)
+        return (merged_text, merged, len(ordered_segments), len(durations))
 
 
 
@@ -940,6 +1706,10 @@ NODE_CLASS_MAPPINGS = {
     "VRGDG_MuteUnmute4PromptCreatorWF_0": VRGDG_MuteUnmute4PromptCreatorWF_0,
     "VRGDG_PromptCreatorUI": VRGDG_PromptCreatorUI,
     "VRGDG_MultiStringConcat": VRGDG_MultiStringConcat,
+    "VRGDG_StoryGroupJsonFixer": VRGDG_StoryGroupJsonFixer,
+    "VRGDG_LyricSegmentJsonFixer": VRGDG_LyricSegmentJsonFixer,
+    "VRGDG_LyricSegmentDurationMerger": VRGDG_LyricSegmentDurationMerger,    
+    
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -960,4 +1730,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "VRGDG_MuteUnmute4PromptCreatorWF_0": "VRGDG_MuteUnmute4PromptCreatorWF_0",
     "VRGDG_PromptCreatorUI": "VRGDG_PromptCreatorUI",
     "VRGDG_MultiStringConcat": "VRGDG_MultiStringConcat",
+    "VRGDG_StoryGroupJsonFixer": "VRGDG_StoryGroupJsonFixer",
+    "VRGDG_LyricSegmentJsonFixer": "VRGDG_LyricSegmentJsonFixer",
+    "VRGDG_LyricSegmentDurationMerger": "VRGDG_LyricSegmentDurationMerger",    
 }
